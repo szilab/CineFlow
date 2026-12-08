@@ -79,6 +79,7 @@ steps:
 | `kind` | `movie`, `tv` or `both` | media kind of the flow (default `movie`); the flow passes it to every module it calls. `both` runs the steps twice, first for movies, then for TV series |
 | `library_directory` | path | library folder inside the export directory for the library steps (default: the media kind) |
 | `search_preference` | list | release name words by priority (the first word decides, the next one only on a tie), used by Jackett and the library |
+| `release_preferences` | mapping | optional [shared, movie and TV release policy](CONFIGURATION.md#release-preferences-by-media-kind) |
 | `steps` | list | ordered step definitions |
 
 ## 4. Steps
@@ -496,9 +497,10 @@ steps:
   input: previous
 ```
 
-In the GUI the steps that add data can also be placed among the filters;
-they then run on the items left, in their order (here: Jackett after the
-season choice).
+In the GUI use **Look up metadata**, **Next season to download**, and **Find
+releases** in this order. Choosing a new season clears any earlier release.
+**Add torrents** checks that the selection still belongs to the chosen target.
+Existing Jackett `enrich` steps can still find releases after `next_season`.
 
 ### Movies and TV series in one flow
 
@@ -508,6 +510,103 @@ default library folder follows the kind of the pass (`movie`, then `tv`). The
 passes are independent: a failed movie pass does not stop the TV pass, but
 the run is reported as failed with the error of each failed pass. Test runs
 report the steps of both passes.
+
+### Jellyfin season and episode favorites
+
+Use two flows for the request catalog and downloads. The catalog flow below
+refreshes existing shows as well as adding new ones from TMDb.
+
+```yaml
+name: Publish TV request catalog
+kind: tv
+library_directory: tv-requests
+steps:
+  - name: Trending series
+    module: tmdb
+    action: get
+  - name: Previously exported series
+    module: library
+    action: get
+  - name: Merge sources
+    module: tools
+    action: remove_duplicates
+    input: [Trending series, Previously exported series]
+  - name: TV episode catalog
+    module: tmdb
+    action: lookup_metadata
+    input: previous
+    config: {include_episodes: true}
+  - name: Export catalog
+    module: library
+    action: export_catalog
+    input: previous
+```
+
+Point a Jellyfin **TV Shows** library at that folder. Keep a separate library
+for playable media. The export creates one Jellyfin `.disc` placeholder and
+episode metadata for each known aired, numbered episode. Existing paths stay
+in place, including generated MKVs. Upcoming episodes appear after their air
+date, and specials require `include_specials: true` in the export and planner.
+Catalog items are exempt from age and count cleanup.
+
+In the download flow, use Jellyfin's library display names in `parentLibrary`.
+
+```yaml
+name: Download TV requests
+kind: tv
+steps:
+  - name: Jellyfin download favorites
+    module: jellyfin
+    action: get_requests
+    input:
+      query: {parentLibrary: TV Requests, allUsers: true}
+  - name: Look up metadata
+    module: tmdb
+    action: lookup_metadata
+    input: previous
+    config: {include_episodes: true}
+  - name: Choose what to download
+    module: jellyfin
+    action: plan_download
+    input:
+      data: previous
+      query: {parentLibrary: TV Media}
+    config: {series_favorites: explicit_only}
+  - name: Find releases
+    module: jackett
+    action: find_releases
+    input: previous
+  - name: Add torrents
+    module: qbittorrent
+    action: put
+    input: previous
+```
+
+Favorite Season 4 to request its aired episodes. Favorite individual episodes
+to restrict the request to those episodes. For each user, explicit season
+or episode favorites take priority over that user's series favorite. A season
+favorite still covers its season when the user also favorites an episode
+inside it. Independent users' requests are combined. Set `series_favorites:
+next_season` to use watched progress for standalone series favorites.
+
+An eligible named single-season pack can fill a whole verified aired season.
+If the season is partially downloaded or still airing, CineFlow looks for
+individual releases or episode ranges entirely within the outstanding set. An
+individual request stays pending if the only available releases contain extra
+episodes. CineFlow infers coverage from release names.
+
+Favorites remain in Jellyfin after fulfillment. A standing season favorite can
+request later episodes as they air. Removing a favorite stops new submissions
+after the next complete snapshot. Active torrents and downloaded files stay
+in place. Observing a removal and a re-add lets CineFlow request a previously
+fulfilled episode again.
+
+CineFlow stores fulfillment and active reservations in `downloads.sqlite3` in
+its application directory. Keep this file when moving CineFlow. An ambiguous
+submission is held until CineFlow can check its status with the original
+client. Transmission requires a recognized torrent hash for a tracked
+submission. qBittorrent uses the hash when available and a generated
+`cineflow-…` tag for other links.
 
 ## 12. Workflow Runtime View
 

@@ -12,7 +12,7 @@ from cineflow.core.schema import (
 )
 from cineflow.core.logger import log
 from cineflow.utils.misc import release_parsers
-from cineflow.utils.torrent import join_path
+from cineflow.utils.torrent import info_hash, join_path, magnet_hash
 
 
 class Transmission(TorrentClientBase):
@@ -83,16 +83,23 @@ class Transmission(TorrentClientBase):
             return []
         return self._map_torrents(items=data, query=query)[:self._limit]
 
-    def put(self, data: List[Dict]) -> List[Dict]:
-        """Add torrent to the download list."""
-        if not data:
-            log("No data provided to add to Transmission.", level='MSG')
-            return data
-        for media in data:
-            if params := self._prepare_params(media=media):
-                response = self._rpc_request(method='torrent-add', params=params)
-                self._handle_response(media=media, response=response)
-        return data
+    def _add_torrent(self, media: dict, params: dict) -> None:
+        response = self._rpc_request(method='torrent-add', params=params)
+        self._handle_response(media=media, response=response)
+
+    def _claim_locator(self, params: dict, batch: str) -> str | None:
+        if metainfo := params.get('metainfo'):
+            return info_hash(base64.b64decode(metainfo))
+        return magnet_hash(params.get('filename', ''))
+
+    def _claim_present(self, locator: str) -> bool | None:
+        result = self._rpc_request(method='torrent-get', params={'ids': [locator], 'fields': ['hashString']})
+        torrents = (result or {}).get('torrents')
+        if not isinstance(torrents, list) or any(not isinstance(torrent, dict) for torrent in torrents):
+            return None
+        if not torrents:
+            return False
+        return True if any(str(torrent.get('hashString')).lower() == locator.lower() for torrent in torrents) else None
 
     def check_connection(self) -> dict:
         """Test the RPC session and credentials."""

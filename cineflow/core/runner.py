@@ -10,11 +10,14 @@ import threading
 import time
 from datetime import datetime
 import yaml
+from cineflow.core import catalog
 from cineflow.core.config import cfg
 from cineflow.core.bases.module import ModuleBase, _merge_config
 from cineflow.core.bases.worker import WorkerBase
 from cineflow.core.logger import log, log_context
+from cineflow.core.release_preferences import module_limits, preference_issues, resolve_preferences
 from cineflow.core.schema import DEFAULT_MEDIA_KIND, FLOW_SETTINGS, flow_media_kind, run_kinds, validate_value
+from cineflow.core.validation import dependency_issues
 from cineflow.utils.misc import load_module
 from cineflow.runtime import config_directory
 
@@ -186,12 +189,13 @@ class FlowManager(WorkerBase):
 class Flow(WorkerBase):  # pylint: disable=too-few-public-methods,too-many-instance-attributes
     """Class to manage the execution of a flow."""
 
-    def __init__(self, file: str, definition: dict | None = None) -> None:
+    def __init__(self, file: str, definition: dict | None = None, *, preview: bool = False) -> None:
         """Initialize the task runner from a flow file, or from ``definition`` when given."""
         super().__init__()
         self._file = file
         self._definition = definition
         self._filename = os.path.basename(file)
+        self._preview = preview
         self.name = 'Unnamed Flow'
         self.steps = []
         self.priority = 99
@@ -320,7 +324,7 @@ class Flow(WorkerBase):  # pylint: disable=too-few-public-methods,too-many-insta
             except Exception as exc:  # pylint: disable=broad-except
                 log(f"Stop flow, error calling action '{step.get('name')}' -> {exc}", level="ERROR")
                 return 'failed', f"Step '{step.get('name')}': {exc}"
-            if outp is None and step.get("action") == "get":
+            if self._retrieval_failed(step, outp):
                 log(
                     f"Step '{step.get('name')}' failed to retrieve data. "
                     "Aborting flow to prevent logic errors.", level="ERROR")
@@ -354,17 +358,28 @@ class Flow(WorkerBase):  # pylint: disable=too-few-public-methods,too-many-insta
     def _load_module(self, step: dict) -> ModuleBase | None:
         """Load a module by its name."""
         name = step.get('module')
-        config = step.get('config') or {}
+        overrides = step.get('config') or {}
+        config = {}
         instance_id = step.get('instance')
         if instance_id:
             instance = (cfg('instances') or {}).get(instance_id)
             if not isinstance(instance, dict) or instance.get('module') != name:
                 log(f"Module instance '{instance_id}' of '{name}' not found, stop flow.", level="ERROR")
                 return None
-            # module defaults < instance settings < step settings
-            config = _merge_config(instance.get('config') or {}, config)
+            config = instance.get('config') or {}
+        # module defaults < instance settings < flow policy < step settings < environment
+        if name in ('jackett', 'library'):
+            preferences = self.settings.get('release_preferences', {})
+            if preferences.get('default') or preferences.get(self.run_kind):
+                policy = resolve_preferences(preferences, self.run_kind, self.settings.get('search_preference', []))
+                config = _merge_config(config, {'_release_policy': policy})
+                if name == 'jackett':
+                    config = _merge_config(config, module_limits(policy))
+        config = _merge_config(config, overrides)
         # every module handles the media kind of the flow
         config = _merge_config(config, {'kind': self.run_kind})
+        if self._preview:
+            config['_preview'] = True
         config = _merge_config(config, self._module_settings(name))
         # Use a hash of the config to reuse instances with identical settings
         cache_key = f"{name}_{instance_id}_{hash(str(config))}"
@@ -391,6 +406,14 @@ class Flow(WorkerBase):  # pylint: disable=too-few-public-methods,too-many-insta
             return None
         return action
 
+    @staticmethod
+    def _retrieval_failed(step: dict, output: Any) -> bool:
+        if output is not None:
+            return False
+        definition = catalog.definition(step.get('module'))
+        action = definition.action(step.get('action')) if definition else None
+        return step.get('action') == 'get' or bool(action and action.retrieval)
+
     def _load_input(self, step: dict) -> Any:
         """Load input data for the action."""
         inp = step.get("input")
@@ -410,7 +433,7 @@ class Flow(WorkerBase):  # pylint: disable=too-few-public-methods,too-many-insta
         """Handle list input by merging outputs from previous steps."""
         merged = []
         for s in inp:
-            output_key = str(s).strip("{}")
+            output_key = str(s).strip("{}").strip()
             if output_key in self._outputs:
                 val = self._outputs[output_key]
                 if val is not None:
@@ -422,7 +445,7 @@ class Flow(WorkerBase):  # pylint: disable=too-few-public-methods,too-many-insta
     def _handle_string_input(self, inp: str) -> Any:
         """Handle string input, resolving references to previous step outputs."""
         if inp.startswith("{{") and inp.endswith("}}"):
-            output_key = inp.strip("{}")
+            output_key = inp.strip("{}").strip()
             if output_key in self._outputs:
                 return self._outputs[output_key]
             log(f"Output '{output_key}' not found, passing raw input.", level="WARNING")
@@ -505,6 +528,13 @@ class Flow(WorkerBase):  # pylint: disable=too-few-public-methods,too-many-insta
                 log(f"Invalid '{flow_key}' in '{self._filename}': {issues[0].message}", level="WARNING")
                 continue
             self.settings[flow_key] = value
+        preferences = data.get('release_preferences')
+        if issues := preference_issues(preferences):
+            self._settings_valid = False
+            for issue in issues:
+                log(f"Flow file '{self._filename}': {issue}", level="WARNING")
+        elif preferences:
+            self.settings['release_preferences'] = preferences
 
     def _validate_flow(self) -> bool:
         self._parse_file()
@@ -524,4 +554,9 @@ class Flow(WorkerBase):  # pylint: disable=too-few-public-methods,too-many-insta
                     level="WARNING"
                 )
                 return False
+        errors = [issue for issue in dependency_issues(self.steps, self.kind) if issue.level == 'error']
+        for issue in errors:
+            log(f"Flow file '{self._filename}': {issue}", level="WARNING")
+        if errors:
+            return False
         return True

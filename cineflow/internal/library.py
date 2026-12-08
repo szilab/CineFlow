@@ -4,12 +4,14 @@ from dataclasses import fields
 from typing import List, Dict
 from PIL import Image
 from cineflow.core.logger import log
-from cineflow.utils.misc import evaluate, fix_imdbid, sanitize_name, search_preference_score
+from cineflow.utils.misc import evaluate, fix_imdbid, sanitize_name
 from cineflow.utils.image import ImageHandler, KnownColors
 from cineflow.core.bases.module import LibraryBase
+from cineflow.core.download import RELEASE_FIELDS, aired_catalog, media_identity
+from cineflow.core.release_preferences import release_rank
 from cineflow.runtime import EXPORT_ENVIRONMENT
 from cineflow.core.schema import (
-    ModuleDefinition, ActionDefinition, Field, INPUT_DATA, INPUT_NONE, ITEM_FIELDS, MUST_MATCH,
+    ModuleDefinition, ActionDefinition, Field, INPUT_DATA, INPUT_NONE, ITEM_FIELDS, MUST_MATCH, INCLUDE_SPECIALS,
 )
 
 POSTER_RULE = (
@@ -84,6 +86,10 @@ class Library(LibraryBase):
                              input=INPUT_DATA, fields=(MUST_MATCH,)),
             ActionDefinition('put', 'Export to library', "Export items with posters to the library.",
                              input=INPUT_DATA, side_effects=True, fields=(POSTER_RULES,)),
+            ActionDefinition('export_catalog', 'Export Jellyfin request catalog',
+                             "Create placeholders for aired TV episodes and preserve existing paths.",
+                             input=INPUT_DATA, side_effects=True, fields=(INCLUDE_SPECIALS, POSTER_RULES),
+                             role='catalog_export'),
             ActionDefinition('remove', 'Remove from library', "Delete the items from the library.",
                              input=INPUT_DATA, output='none', destructive=True),
         ),
@@ -141,7 +147,13 @@ class Library(LibraryBase):
         result = []
         for media in data or []:
             if match := self._stored_match(items=stored, media=media):
+                scoped = 'download_target' in media or 'download_requests' in media
+                if scoped:
+                    media = media.copy()
                 for key, value in match.items():
+                    if scoped and key in (*RELEASE_FIELDS, 'season', 'wanted_episodes', 'download_target',
+                                          'download_requests'):
+                        continue
                     media.setdefault(key, value)
                 log(f"Item '{media.get('title')}' ({media.get('year')}) extended from the library.")
             elif self.cfg('must_match', default=False):
@@ -174,13 +186,8 @@ class Library(LibraryBase):
             elif self._handler.exists(item=item):
                 existing = self._handler.imprt(item=item)
             if existing:
-                preferences = self.cfg('search_preference', default=[])
-                current_score = search_preference_score(
-                    existing.get('torrent'), preferences,
-                )
-                candidate_score = search_preference_score(
-                    media.get('torrent'), preferences,
-                )
+                current_score = self._release_rank(existing)
+                candidate_score = self._release_rank(media)
                 if candidate_score <= current_score:
                     log(
                         f"Item '{item}' already has an equal or better release "
@@ -213,6 +220,30 @@ class Library(LibraryBase):
                     self._handler.remove(item=item)
             except KeyError:
                 pass
+
+    def export_catalog(self, data: list[dict]) -> list[dict]:
+        """Publish aired numbered TV episodes for Jellyfin's request library."""
+        if self.kind == 'movie':
+            return self.put(data)
+        result = []
+        for media in data or []:
+            identity = media_identity(media, 'tv')
+            if not identity or identity[1] != 'tmdbid' or 'tv_catalog' not in media:
+                raise ValueError("Jellyfin catalog export requires verified TMDb episode metadata.")
+            aired = aired_catalog(media, specials=self.cfg('include_specials', default=False))
+            if not any(aired.values()):
+                result.append({**media, 'catalog_status': 'no applicable aired episodes'})
+                continue
+            seasons = {int(number): record for number, record in media['tv_catalog'].items()}
+            records = {season: [entry for entry in seasons[season]['episodes'] if entry['number'] in numbers]
+                       for season, numbers in aired.items()}
+            info = {key: media[key] for key in ('title', 'alttitle', 'year', 'tmdbid', 'imdbid', 'tvdbid')
+                    if media.get(key)}
+            name = self._item_name(info)
+            poster = (lambda media=media: self._create_poster(media)) if media.get('poster') else None
+            location = self._handler.publish_catalog(name, info, records, poster=poster)
+            result.append({**media, 'directory': location, 'catalog_status': 'published'})
+        return result
 
     def _item_name(self, media: dict, key: str = 'title') -> str:
         """Generate a library item name for the media."""
@@ -249,14 +280,10 @@ class Library(LibraryBase):
 
     def _preferred_item(self, items: List[Dict]) -> Dict:
         """Choose the highest-ranked release with a stable tie breaker."""
-        preferences = self.cfg('search_preference', default=[])
-        return max(
-            items,
-            key=lambda item: (
-                search_preference_score(item.get('torrent'), preferences),
-                item.get('directory', ''),
-            ),
-        )
+        return max(items, key=lambda item: (self._release_rank(item), item.get('directory', '')))
+
+    def _release_rank(self, item: dict) -> tuple:
+        return release_rank(item, self.cfg('search_preference', default=[]), self.cfg('_release_policy'))
 
     def _create_poster(self, media: dict) -> Image.Image:
         """Create a poster for the item."""

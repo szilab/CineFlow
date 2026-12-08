@@ -4,9 +4,12 @@ import copy
 import time
 from typing import List, Dict, Any
 from abc import ABC, abstractmethod
+from uuid import uuid4
 from cineflow.core.logger import log
 from cineflow.core.config import Config, cfg
 from cineflow.core.schema import LIMIT
+from cineflow.core.download import download_ready, selected_episodes
+from cineflow.core.download_state import CLAIM_RECHECK, DownloadState, coverage_key, stable_key
 from cineflow.utils.misc import MEDIA_KINDS, sanitize_name
 from cineflow.utils.request import RequestHandler
 from cineflow.utils.torrent import folder_plan, join_path, media_folder, path_name, same_path
@@ -438,6 +441,75 @@ class MediaServerBase(ConsumerBase, ABC):
 
 class TorrentClientBase(ConsumerBase, ABC):
     """Shared behavior of download client modules."""
+
+    def put(self, data: List[Dict]) -> List[Dict]:
+        """Submit releases while preserving named inputs for scoped steps."""
+        if not data:
+            log("No releases to add.", level='MSG')
+            return data
+        result = data
+        for index, item in enumerate(data):
+            if 'download_target' in item:
+                if result is data:
+                    result = list(data)
+                item = copy.deepcopy(item)
+                result[index] = item
+            if self._download_ready(item) and (params := self._prepare_params(media=item)):
+                self._submit_selected(item, params)
+        return result
+
+    @staticmethod
+    def _download_ready(media: dict) -> bool:
+        if not download_ready(media):
+            log(f"'{media.get('title')}' has no release selected for its download target.", level='WARNING')
+            return False
+        return True
+
+    def _submit_selected(self, media: dict, params: dict) -> None:
+        """Add a torrent, reserving the actual coordinates for Jellyfin requests."""
+        if 'download_requests' not in media:
+            self._add_torrent(media, params)
+            return
+        target = media['download_target']
+        authorized = media['authorized_by']
+        required = {coverage_key(media, target['kind'], target.get('season'), number):
+                    authorized.get(number, []) for number in selected_episodes(media)}
+        state = DownloadState()
+        client = stable_key(self.name, self._url.rstrip('/'), self.cfg('rpc_path', ''))
+        self._reconcile_claims(state, client, required)
+        batch = uuid4().hex
+        locator = self._claim_locator(params, batch)
+        if not locator:
+            media['request_status'] = 'torrent identity unavailable'
+            log(f"Cannot track a submission for '{media.get('title')}' without a torrent identity.", level='WARNING')
+            return
+        if not state.reserve(required, client, batch, locator):
+            media['request_status'] = 'already reserved or favorite no longer authorizes this release'
+            return
+        self._add_torrent(media, params)
+        accepted = media.get(f'{self.name}_status') in ('added', 'duplicate')
+        state.submitted(batch, accepted, media.get('torrent_hash') or locator)
+        media['request_status'] = 'submitted' if accepted else 'submission unconfirmed'
+
+    def _reconcile_claims(self, state: DownloadState, client: str, required: dict) -> None:
+        now = time.time()
+        for claim in state.claims(required):
+            if claim['client'] == client and now - claim['changed'] >= CLAIM_RECHECK[claim['state']]:
+                present = self._claim_present(claim['locator'])
+                if present is not None:
+                    state.reconcile(claim, present)
+
+    def _add_torrent(self, media: dict, params: dict) -> None:
+        raise NotImplementedError
+
+    def _prepare_params(self, media: dict) -> dict | None:
+        raise NotImplementedError
+
+    def _claim_locator(self, params: dict, batch: str) -> str | None:
+        raise NotImplementedError
+
+    def _claim_present(self, locator: str) -> bool | None:
+        raise NotImplementedError
 
     def _download_directory(self, media: dict) -> str | None:
         """Return the download directory of an item; ``kind_folder`` adds its media kind (movie or tv)."""

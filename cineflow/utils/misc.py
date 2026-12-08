@@ -187,6 +187,40 @@ def release_seasons(item: dict) -> list[int] | None:
     return list(item.get('seasons') or [item['season']])
 
 
+def exact_tv_coverage(name: str) -> tuple[int, set[int]] | None:
+    """Read explicit coverage from a conventional single-season release name."""
+    text = re.sub(r'\s+', '.', str(name or '').strip())
+    markers = list(_SERIES_MARKER.finditer(text))
+    if len(markers) != 1 or markers[0].start() == 0:
+        return None
+    marker = markers[0]
+    season = int(marker.group(1) or marker.group(3))
+    tail = text[marker.end():]
+    if marker.group(2) is None:
+        excluded = r'(?:^|[.])(?:E\d|S\d|Series[.]Complete|Complete[.]Series)'
+        if _SEASON_RANGE.match(tail) or re.search(excluded, tail, re.IGNORECASE):
+            return None
+        return season, set()
+    first = int(marker.group(2))
+    episodes = {first}
+    if span := re.match(r'^-E?(\d{1,3})(?!\d)', tail, re.IGNORECASE):
+        end = int(span.group(1))
+        if end <= first:
+            return None
+        episodes.update(range(first + 1, end + 1))
+        tail = tail[span.end():]
+    else:
+        while more := re.match(r'^\.?E(\d{1,3})(?!\d)', tail, re.IGNORECASE):
+            number = int(more.group(1))
+            if number <= max(episodes):
+                return None
+            episodes.add(number)
+            tail = tail[more.end():]
+    if not first or re.match(r'^(?:[.-]?E\d|-[0-9]|[_&+,]\d|[+&,])', tail, re.IGNORECASE):
+        return None
+    return season, episodes
+
+
 def series_title(name: str):
     """Extract the show title from a TV release name."""
     return (series_info(name) or {}).get('title')

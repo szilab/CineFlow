@@ -19,6 +19,7 @@ const state = {
   issues: [],
   runtime: null,
   stepIndex: null,      // selected step
+  preferenceScope: 'default',
   instanceId: null,     // selected instance in the modules view
   instanceDraft: null,
   instanceIssues: [],
@@ -319,9 +320,22 @@ function objectListField(spec, value, onChange, opts = {}) {
     const kept = items.filter((item) => !isEmpty(item));
     onChange(kept.length ? kept.map((item) => ({ ...item })) : undefined);
   };
+  const move = (from, to) => {
+    [items[from], items[to]] = [items[to], items[from]];
+    write();
+    draw();
+  };
   const draw = () => {
     list.replaceChildren(...items.map((item, index) => h('div', { class: 'object-item' },
       h('div', { class: 'object-item-head' }, h('span', {}, `${name} ${index + 1}`),
+        spec.ordered && index > 0 ? h('button', {
+          type: 'button', class: 'btn ghost small', 'aria-label': `Move ${name} ${index + 1} earlier`,
+          onclick: () => move(index, index - 1),
+        }, '↑') : null,
+        spec.ordered && index + 1 < items.length ? h('button', {
+          type: 'button', class: 'btn ghost small', 'aria-label': `Move ${name} ${index + 1} later`,
+          onclick: () => move(index, index + 1),
+        }, '↓') : null,
         items.length > 1 || !spec.required ? h('button', {
           type: 'button', class: 'word-remove', title: `Remove ${name.toLowerCase()} ${index + 1}`,
           'aria-label': `Remove ${name.toLowerCase()} ${index + 1}`,
@@ -561,6 +575,7 @@ async function loadBasics() {
   ]);
   state.catalog = catalog.modules;
   state.flowSettings = catalog.flow_settings || [];
+  state.releasePreferences = catalog.release_preferences;
   state.exportDir = catalog.export_directory || '';
   state.defaultExportDir = catalog.default_export_directory || '';
   state.instances = instances.instances;
@@ -886,9 +901,81 @@ function renderFlowSettings() {
   const flow = state.flow;
   const used = (setting) => (flow.steps || []).some((step) => isObject(step) && setting.modules.includes(step.module))
     || !isEmpty(flow[setting.key]);
-  const fields = flowSettingFields((state.flowSettings || []).filter(used));
-  return fields.length ? h('div', { class: 'flow-settings', id: 'flow-settings' }, h('div', { class: 'form-grid' }, fields))
+  const fields = flowSettingFields((state.flowSettings || []).filter((item) => used(item)
+    && item.key !== 'search_preference'));
+  const release = (state.flowSettings || []).find((item) => item.key === 'search_preference' && used(item));
+  const prefs = state.releasePreferences && (release || flow.release_preferences) ? renderReleasePreferences(release) : null;
+  return fields.length || prefs ? h('div', { class: 'flow-settings', id: 'flow-settings' },
+    h('div', { class: 'form-grid' }, fields), prefs)
     : h('div', { id: 'flow-settings', hidden: true });
+}
+
+const RELEASE_SCOPES = [['default', 'Shared'], ['movie', 'Movies'], ['tv', 'TV series']];
+const RELEASE_LIMIT_KEYS = { min_seeders: 'min_seeders', resolution: 'resolution', size_limit_gb: 'max_release_gib' };
+
+function releaseValue(kind, key) {
+  const settings = state.flow.release_preferences || {};
+  if (kind !== 'default') {
+    const override = getPath(settings[kind], key);
+    if (override !== undefined && override !== null) return [override, kind === 'movie' ? 'Movies' : 'TV series'];
+  }
+  const shared = getPath(settings.default, key);
+  return shared === undefined || shared === null ? [] : [shared, 'Shared'];
+}
+
+function setReleaseValue(scope, key, value) {
+  const next = clone(state.flow.release_preferences) || {};
+  setPath(next, `${scope}.${key}`, value);
+  if (key === 'rank' && Array.isArray(value) && !value.length) {
+    (next[scope] ||= {}).rank = [];
+  }
+  updateFlow('release_preferences', isEmpty(next) ? undefined : next);
+}
+
+function renderReleasePreferences(legacy) {
+  const policy = state.releasePreferences;
+  const scope = state.preferenceScope;
+  const current = (state.flow.release_preferences || {})[scope] || {};
+  const slot = h('div', { class: 'section-gap' });
+  const redraw = () => {
+    const replacement = renderReleasePreferences(legacy);
+    if (slot.querySelector('details').open) replacement.querySelector('details').open = true;
+    slot.replaceWith(replacement);
+  };
+  const at = (key) => state.issues.filter((issue) => issue.path.slice(0, 3).join('.')
+    === `release_preferences.${scope}.${key.split('.')[0]}`);
+  const control = (spec, key) => {
+    const value = getPath(current, key);
+    const [shared] = scope === 'default' ? [] : releaseValue('default', key);
+    const fallback = key === 'rank' && shared === undefined ? state.flow.search_preference : shared;
+    const display = Array.isArray(fallback) ? fallback.map((rule) => isObject(rule)
+      ? `${rule.field} ${rule.value}` : rule).join(', ') || 'No ranking rules' : fallback;
+    const hint = display === undefined ? 'Use module and flow defaults' : `Inherited value: ${display}`;
+    const input = fieldInput(spec, value, (next) => setReleaseValue(scope, key,
+      key === 'rank' ? next ?? [] : next), {
+      stacked: true, inherit: display === undefined ? '' : String(display),
+      itemIssues: (index, child) => at(key).filter((issue) => issue.path.slice(-2).join('.') === `${index}.${child}`),
+    });
+    return h('div', { class: spec.type === 'list' ? 'wide' : '' }, input,
+      value === undefined ? h('div', { class: 'hint' }, hint) : null,
+      key === 'rank' && value === undefined ? h('button', {
+        type: 'button', class: 'btn ghost small', onclick: () => { setReleaseValue(scope, key, []); redraw(); },
+      }, 'Clear inherited ranking') : null,
+      key === 'rank' && value !== undefined ? h('button', {
+        type: 'button', class: 'btn ghost small', onclick: () => { setReleaseValue(scope, key, undefined); redraw(); },
+      }, 'Use inherited ranking') : null,
+      h('div', { dataset: { issuePath: `release_preferences.${scope}.${key}` } }));
+  };
+  const fields = policy.fields.filter((spec) => scope !== 'movie' || spec.key !== 'pack_order');
+  const limits = policy.limits.filter((spec) => scope !== 'movie' || !['max_episode_gib', 'max_season_pack_gib'].includes(spec.key));
+  const pane = h('details', { class: 'release-preferences', open: !isEmpty(state.flow.release_preferences) },
+    h('summary', {}, 'Release preferences'),
+    segmented('Applies to', RELEASE_SCOPES, scope, (value) => { state.preferenceScope = value; redraw(); }),
+    h('div', { class: 'form-grid' }, fields.map((spec) => control(spec, spec.key))),
+    h('h3', {}, 'Hard limits'), h('div', { class: 'form-grid' }, limits.map((spec) => control(spec, `limits.${spec.key}`))),
+    legacy && scope === 'default' ? moreOptions(flowSettingFields([legacy]), !isEmpty(state.flow.search_preference)) : null);
+  slot.append(pane);
+  return slot;
 }
 
 /** Form fields of flow settings. */
@@ -981,9 +1068,6 @@ function updateIssueViews() {
   if (stepIssues && state.stepIndex !== null) {
     stepIssues.replaceChildren(issueList(issuesAt(state.issues, ['steps', state.stepIndex])) || '');
   }
-  document.querySelectorAll('[data-step-issues]').forEach((el) => {
-    el.replaceChildren(issueList(stepOwnIssues(Number(el.dataset.stepIssues), moduleDef(el.dataset.module))) || '');
-  });
   document.querySelectorAll('[data-issue-path]').forEach((el) => {
     const path = el.dataset.issuePath.split('.');
     el.replaceChildren(...fieldIssues(state.issues.filter((issue) => issue.path.join('.') === path.join('.'))));
@@ -1174,7 +1258,8 @@ function renderStepEditor(index) {
   panel.append(h('div', { id: 'step-issues' }, issueList(stepIssues) || ''));
 
   const before = panel.children.length;
-  if (action && action.stage === 'source') panel.append(...renderEnrichEditor(step));
+  const order = stepOrderControls(step);
+  if (order) panel.append(order);
   const query = renderQueryEditor(step, action, at);
   // module settings shown on this step go before the "More options" of the query
   const own = renderModuleOverrides(step, mod, action, at);
@@ -1199,8 +1284,28 @@ function renderModuleOverrides(step, mod, action, at) {
   const instance = instanceById(step.instance || step.module);
   return action.overrides.map((key) => mod.fields.find((spec) => spec.key === key)).filter(Boolean).map((spec) => {
     const value = getPath(step.config || {}, spec.key);
-    const inherited = instance ? getPath(instance.config || {}, spec.key) ?? spec.default : spec.default;
-    const none = inherited === undefined || inherited === null || inherited === '' || inherited === 0;
+    const defaultInstance = instanceById(step.module);
+    const [inherited, layer] = getPath(instance && instance.config, spec.key) !== undefined
+      ? [getPath(instance.config, spec.key), instance.default ? 'module' : instance.name]
+      : [getPath(defaultInstance && defaultInstance.config, spec.key) ?? spec.default, 'module'];
+    const format = (setting) => setting === undefined || setting === null || setting === '' || setting === 0
+      ? (spec.type === 'select' ? 'any' : 'no limit') : String(setting);
+    const env = (instance && instance.environment || {})[spec.key];
+    const kind = state.flow.kind || 'movie';
+    const kinds = kind === 'both' ? ['movie', 'tv'] : [kind];
+    const effective = kinds.map((mediaKind) => {
+      const policyKey = RELEASE_LIMIT_KEYS[spec.key];
+      const [override, source] = mod.id === 'jackett' && policyKey ? releaseValue(mediaKind, 'limits.' + policyKey) : [];
+      return { value: override ?? inherited, source: source || layer, kind: mediaKind };
+    });
+    const scopeText = effective.map((result) => {
+      const label = kind === 'both' ? (result.kind === 'tv' ? 'TV: ' : 'Movies: ') : '';
+      return label + format(result.value) + ' from ' + result.source;
+    }).join(' · ');
+    if (env) {
+      return h('div', { class: 'field' }, h('label', {}, spec.label),
+        h('div', { class: 'hint' }, `${format(env.value)} from ${env.name}`));
+    }
     return fieldInput(spec, value, (next) => {
       const config = clone(step.config) || {};
       setPath(config, spec.key, next);
@@ -1208,7 +1313,8 @@ function renderModuleOverrides(step, mod, action, at) {
       markDirty();
     }, {
       issues: at('config', spec.key),
-      inherit: none ? (spec.type === 'select' ? 'any' : 'no limit') : String(inherited),
+      inherit: format(effective[0].value),
+      extra: h('div', { class: 'hint' }, value === undefined ? scopeText : 'Overridden in this step'),
       switch: true,
     });
   });
@@ -1311,16 +1417,21 @@ function renderStepSettings(step, mod, action, stepIssues, at, rerender) {
  */
 function scopeField(spec, query, setKeys, instanceId, issues) {
   const id = `f-${Math.random().toString(36).slice(2)}`;
+  const inverse = spec.inverse_key;
+  const all = spec.all_key;
+  const itemLabel = spec.choices === 'users' ? 'user' : 'library';
   const raw = query[spec.key];
   let names = isEmpty(raw) ? [] : (Array.isArray(raw) ? raw : [raw]).map(String);
-  let mode = !names.length ? 'all' : query[spec.inverse_key] === true ? 'except' : 'only';
+  let mode = inverse ? (!names.length ? 'all' : query[inverse] ? 'except' : 'only')
+    : all ? (query[all] ? 'all' : names.length ? 'only' : 'first') : 'only';
   let offered = null;   // names read from the service, null while loading or when it failed
   const chips = h('ul', { class: 'word-chips scope-chips', 'aria-label': spec.label });
   const write = () => {
-    const updates = { [spec.key]: undefined, [spec.inverse_key]: undefined };
-    if (mode !== 'all' && names.length) {
+    const updates = { [spec.key]: undefined };
+    if (inverse) updates[inverse] = mode === 'except' && names.length ? true : undefined;
+    if (all) updates[all] = mode === 'all' ? true : undefined;
+    if (['only', 'except'].includes(mode) && names.length) {
       updates[spec.key] = names.length === 1 ? names[0] : names.slice();
-      if (mode === 'except') updates[spec.inverse_key] = true;
     }
     setKeys(updates);
     draw();
@@ -1331,7 +1442,7 @@ function scopeField(spec, query, setKeys, instanceId, issues) {
   const adder = () => {
     if (offered === null) {
       const input = h('input', {
-        type: 'text', class: 'scope-add', placeholder: 'library name, Enter to add',
+        type: 'text', class: 'scope-add', placeholder: `${itemLabel} name, Enter to add`,
         onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); add(e.target.value.trim()); } },
       });
       return h('li', { class: 'scope-adder' }, input);
@@ -1339,11 +1450,11 @@ function scopeField(spec, query, setKeys, instanceId, issues) {
     const left = offered.filter((name) => !names.includes(name));
     if (!left.length) return null;
     const select = h('select', { class: 'scope-add', onchange: (e) => add(e.target.value) },
-      h('option', { value: '' }, '+ Add library…'), left.map((name) => h('option', { value: name }, name)));
+      h('option', { value: '' }, `+ Add ${itemLabel}…`), left.map((name) => h('option', { value: name }, name)));
     return h('li', { class: 'scope-adder' }, select);
   };
   const draw = () => {
-    chips.hidden = mode === 'all';
+    chips.hidden = ['all', 'first'].includes(mode);
     chips.replaceChildren(...names.map((name) => h('li', { class: 'word-chip' },
       h('span', { class: 'word-text' }, offered && !offered.includes(name) ? `${name} (not found)` : name),
       h('button', {
@@ -1356,8 +1467,9 @@ function scopeField(spec, query, setKeys, instanceId, issues) {
   if (instanceId) {
     loadChoices(instanceId, spec.choices).then((list) => { offered = list; draw(); }).catch(() => draw());
   }
-  const slider = sliderInput(id, [['all', 'All'], ['only', 'Only'], ['except', 'All except']], mode,
-    (value) => { mode = value; write(); });
+  const options = inverse ? [['all', 'All'], ['only', 'Only'], ['except', 'All except']]
+    : all ? [['first', 'First user'], ['only', 'Selected'], ['all', 'All users']] : null;
+  const slider = options ? sliderInput(id, options, mode, (value) => { mode = value; write(); }) : null;
   return h('div', { class: `field inline${issues.some((i) => i.level === 'error') ? ' has-error' : ''}` },
     h('div', { class: 'field-row' },
       h('div', { class: 'field-label' }, h('label', { for: id }, spec.label)),
@@ -1398,9 +1510,9 @@ function renderQueryEditor(step, action, at) {
         commit(model);
       };
       const queryInput = (spec) => {
-        if (spec.inverse_key) {
+        if (spec.inverse_key || spec.multiple) {
           return scopeField(spec, isObject(model.query) ? model.query : {}, setKeys, step.instance || step.module,
-            at('input', 'query', spec.key).concat(at('input', 'query', spec.inverse_key)));
+            at('input', 'query', spec.key).concat(at('input', 'query', spec.inverse_key || spec.all_key)));
         }
         // a dropdown with an "All" entry writes `all_key: true` instead of a value
         const allSpec = spec.all_key && action.query.find((item) => item.key === spec.all_key);
@@ -1514,28 +1626,33 @@ function editFunnel(change) {
   render();
 }
 
-/** Position of a module in the catalog; data is added to items in this order. */
-function moduleOrder(moduleId) {
-  return state.catalog.findIndex((mod) => mod.id === moduleId);
-}
-
-/** Add (checked) or remove the step that adds a module's data to the items of a source. */
-const MUST_MATCH = 'must_match';
-
-function toggleEnrich(source, moduleId, actionId, checked, config) {
-  editFunnel((funnel) => {
-    const lane = funnel.lanes.find((item) => item.source === source);
-    if (!lane) return source;
-    if (checked) {
-      const step = newStep(moduleId, actionId);
-      if (config) step.config = config;
-      lane.enrich.push(step);
-      lane.enrich.sort((a, b) => moduleOrder(a.module) - moduleOrder(b.module));
-    } else {
-      lane.enrich = lane.enrich.filter((step) => step.module !== moduleId);
-    }
-    return source;
+function stepOrderControls(step) {
+  const { funnel } = readFunnel();
+  if (!funnel) return null;
+  const lane = funnel.lanes.find((item) => item.enrich.includes(step));
+  const sequence = lane ? lane.enrich : funnel.filters;
+  const position = sequence.indexOf(step);
+  if (position < 0 || (!lane && sequence.length < 2)) return null;
+  const move = (offset) => editFunnel((current) => {
+    const list = lane ? current.lanes.find((item) => item.source === lane.source).enrich : current.filters;
+    const index = list.indexOf(step);
+    list.splice(index, 1);
+    list.splice(index + offset, 0, step);
+    return step;
   });
+  return h('div', { class: 'step-meta' },
+    position > 0 ? h('button', { class: 'btn ghost small', onclick: () => move(-1) }, 'Move earlier') : null,
+    position + 1 < sequence.length
+      ? h('button', { class: 'btn ghost small', onclick: () => move(1) }, 'Move later') : null,
+    lane && (funnel.lanes.length > 1 || funnel.filters.length) ? h('button', {
+      class: 'btn ghost small',
+      onclick: () => editFunnel((current) => {
+        const list = current.lanes.find((item) => item.source === lane.source).enrich;
+        list.splice(list.indexOf(step), 1);
+        current.filters.push(step);
+        return step;
+      }),
+    }, 'Move after processing steps') : null);
 }
 
 /** Picker callback that adds a new step with `place(funnel, step)`; its card shows any missing setup. */
@@ -1568,8 +1685,8 @@ function removeFunnelStep(step) {
 
 const STAGE_PICKERS = {
   source: ['Add a source', 'Where should the items come from?'],
-  filter: ['Add a filter or data', 'Keep only the items you want, or look up more data for the items left, '
-    + 'e.g. the release of the chosen season from Jackett.'],
+  metadata: ['Add a metadata step', 'Choose which service supplies metadata for this source.'],
+  filter: ['Add a processing step', 'Filter items, look up metadata, choose a download target, or find releases.'],
   output: ['Add an action', 'What should happen with the items? Actions are skipped in test runs.'],
 };
 
@@ -1584,7 +1701,11 @@ function openStagePicker(stage, onPick) {
   const local = new Map();
   const groups = state.catalog.map((mod) => {
     // the filter column also takes steps that add data to the filtered items
-    const actions = mod.actions.filter((action) => action.stage === stage || (stage === 'filter' && action.stage === 'enrich'));
+    const actions = mod.actions.filter((action) => {
+      if (stage === 'metadata') return action.role === 'metadata';
+      if (action.role === 'legacy_release' || (mod.id === 'tmdb' && action.id === 'enrich')) return false;
+      return action.stage === stage || (stage === 'filter' && action.stage === 'enrich');
+    });
     // prefer a module that is set up: the step still needs valid module settings
     actions.filter((action) => action.local).forEach((action) => {
       const known = local.get(action.id);
@@ -1681,20 +1802,17 @@ function setupPill(step) {
   }, `set up ${instance.default ? mod.label : instance.name}`);
 }
 
-/** Card of a step; a source card also stands for the steps that add data to its items. */
-function simpleCard(step, lane = null) {
+/** Card of a step, with its own validation and test result. */
+function simpleCard(step) {
   const index = state.flow.steps.indexOf(step);
-  const steps = lane ? [lane.source, ...lane.enrich] : [step];
   const mod = moduleDef(step.module);
   const action = actionDef(step.module, step.action);
-  const issues = steps.flatMap((item) => issuesAt(state.issues, ['steps', state.flow.steps.indexOf(item)]));
+  const issues = issuesAt(state.issues, ['steps', index]);
   const errors = issues.filter((i) => i.level === 'error').length;
   const warnings = issues.length - errors;
   const instance = step.instance ? instanceById(step.instance) : instanceById(step.module);
   const details = stepDetails(step, action);
-  const added = lane ? lane.enrich.map((item) => (moduleDef(item.module) || { label: item.module }).label) : [];
-  const end = steps[steps.length - 1];
-  const title = lane ? (mod ? mod.label : step.module) : action ? action.label : `${step.module}.${step.action}`;
+  const title = action ? action.label : `${step.module}.${step.action}`;
   const card = h('div', {
     class: `scard ${categoryClass(mod)}${index === state.stepIndex ? ' selected' : ''}${errors ? ' err' : warnings ? ' warn' : ''}`,
     tabindex: '0', role: 'button', 'aria-label': `${title}, click to configure`,
@@ -1709,77 +1827,17 @@ function simpleCard(step, lane = null) {
   h('div', { class: 'scard-body' },
     h('div', { class: 'scard-title' }, title, instance && !instance.default ? h('span', { class: 'muted' }, ` · ${instance.name}`) : null),
     details ? h('div', { class: 'scard-sub', title: details }, details) : null,
-    added.length ? h('div', { class: 'scard-sub scard-added' }, `+ data from ${added.join(', ')}`) : null,
     h('div', { class: 'step-meta' },
       action && action.destructive ? h('span', { class: 'pill warn' }, 'deletes') : null,
-      steps.map(setupPill),
+      setupPill(step),
       errors ? h('span', { class: 'pill err' }, `${errors} error${errors === 1 ? '' : 's'}`) : null,
       warnings ? h('span', { class: 'pill warn' }, `${warnings} warning${warnings === 1 ? '' : 's'}`) : null,
-      resultsPill(testResultsFor(state.flow.steps.indexOf(end))))),
+      resultsPill(testResultsFor(index)))),
   h('button', {
     class: 'icon-btn danger', title: 'Remove', 'aria-label': `Remove ${title}`,
     onclick: (e) => { e.stopPropagation(); removeFunnelStep(step); },
   }, '✕'));
   return card;
-}
-
-/** Issues of a step without the missing module settings; its "set up" pill covers those. */
-function stepOwnIssues(index, mod) {
-  const moduleKeys = new Set(((mod && mod.fields) || []).map((spec) => spec.key));
-  return issuesAt(state.issues, ['steps', index])
-    .filter((issue) => !(issue.path[2] === 'config' && moduleKeys.has(issue.path.slice(3).join('.'))));
-}
-
-/**
- * Switches of the services whose data is added to the items of a source. Only
- * set-up modules of another category are offered (a Jellyfin source gets no
- * Plex data); a service the flow already uses stays listed so it can be turned off.
- */
-function renderEnrichEditor(source) {
-  const { funnel } = readFunnel();
-  const lane = funnel && funnel.lanes.find((item) => item.source === source);
-  const sourceModule = moduleDef(source.module);
-  if (!lane || !sourceModule) return [];
-  const choices = state.catalog
-    .map((mod) => [mod, mod.actions.find((action) => action.stage === 'enrich'), lane.enrich.find((item) => item.module === mod.id)])
-    .filter(([mod, action, step]) => action && (step
-      || (mod.id !== source.module && mod.category !== sourceModule.category && !moduleNeedsSetup(mod))));
-  if (!choices.length) return [];
-  const rows = choices.map(([mod, action, step]) => {
-    const index = step ? state.flow.steps.indexOf(step) : -1;
-    // off: no step; on: add the data when found; must: also drop items without a match
-    const strict = action.fields.some((spec) => spec.key === MUST_MATCH);
-    const current = !step ? 'off' : getPath(step.config || {}, MUST_MATCH) === true ? 'must' : 'on';
-    const pick = (value) => {
-      if (value === 'off') { toggleEnrich(source, mod.id, action.id, false); return; }
-      if (!step) {
-        toggleEnrich(source, mod.id, action.id, true, value === 'must' ? { [MUST_MATCH]: true } : undefined);
-        return;
-      }
-      const next = clone(step.config) || {};
-      setPath(next, MUST_MATCH, value === 'must' ? true : undefined);
-      if (isEmpty(next)) delete step.config; else step.config = next;
-      markDirty();
-      render();
-    };
-    const options = [['off', 'Off', 'Do not add this data'], ['on', 'On', 'Add the data when the item is found']];
-    if (strict) options.push(['must', 'Must', 'Add the data and drop the items that are not found']);
-    const control = h('div', { class: 'segmented small', role: 'radiogroup', 'aria-label': mod.label });
-    options.forEach(([value, text, hint]) => control.append(h('button', {
-      type: 'button', role: 'radio', 'aria-checked': String(current === value), class: current === value ? 'active' : '', title: hint,
-      onclick: () => { if (current !== value) pick(value); },
-    }, text)));
-    return h('div', { class: `enrich-option${step ? ' on' : ''} ${categoryClass(mod)}`, title: action.description },
-      h('div', { class: 'enrich-row' }, h('span', { class: 'enrich-name' }, mod.label), step ? setupPill(step) : null, control),
-      step ? h('div', { dataset: { stepIssues: String(index), module: mod.id } }, issueList(stepOwnIssues(index, mod)) || '') : null);
-  });
-  return [
-    h('div', { class: 'section-title first' }, 'Add data from'),
-    h('p', { class: 'muted small enrich-intro' }, 'Look up every item in these services. ',
-      h('strong', {}, 'On'), ' adds the data when the item is found, ',
-      h('strong', {}, 'Must'), ' also drops the items that are not found.'),
-    h('div', { class: 'enrich-list' }, rows),
-  ];
 }
 
 function stageColumn(number, title, hint, body, footer) {
@@ -1809,19 +1867,24 @@ function renderBoard() {
   }
   const hasSource = funnel.lanes.length > 0;
   const canMerge = Boolean(combineAction());
-  const lanes = funnel.lanes.map((lane) => simpleCard(lane.source, lane));
+  const lanes = funnel.lanes.map((lane) => h('div', { class: 'source-lane' },
+    simpleCard(lane.source),
+    lane.enrich.map((step) => simpleCard(step)),
+    stageAdd('+ Add metadata step', () => openStagePicker('metadata', addStep((current, step) => {
+      current.lanes.find((item) => item.source === lane.source).enrich.push(step);
+    })))));
   board.append(
-    stageColumn(1, 'Sources', 'Where the items come from, and what to add to them.', [
+    stageColumn(1, 'Sources', 'Collect items and look up source metadata.', [
       lanes,
       funnel.lanes.length > 1 ? h('div', { class: 'merge-note' }, h('span', { 'aria-hidden': 'true' }, '⤵'),
         'The sources are merged into one list; duplicates are removed.') : null,
     ], hasSource && !canMerge ? null : stageAdd(hasSource ? '+ Add another source' : '+ Add a source',
       () => openStagePicker('source', addStep((current, step) => current.lanes.push({ source: step, enrich: [] }))))),
     h('div', { class: 'board-link', 'aria-hidden': 'true' }),
-    stageColumn(2, 'Filters', 'Optional. Keep only the items you want, or add data to the items left.',
+    stageColumn(2, 'Processing', 'Filter items, choose targets and find releases in order.',
       funnel.filters.length ? funnel.filters.map((step) => simpleCard(step))
         : h('p', { class: 'stage-empty' }, 'No filters: every item goes on.'),
-      stageAdd('+ Add filter or data', () => openStagePicker('filter', addStep((current, step) => current.filters.push(step))),
+      stageAdd('+ Add processing step', () => openStagePicker('filter', addStep((current, step) => current.filters.push(step))),
         !hasSource, hasSource ? undefined : 'Add a source first')),
     h('div', { class: 'board-link', 'aria-hidden': 'true' }),
     stageColumn(3, 'Actions', 'What happens with the items.',
@@ -1858,15 +1921,36 @@ async function runTest(until) {
   }
 }
 
-const PREVIEW_COLUMNS = ['poster', 'title', 'year', 'season', 'episode', 'kind', 'tmdbid', 'imdbid',
-  'resolution', 'seeders', 'size', 'torrent', 'link'];
+const PREVIEW_COLUMNS = ['poster', 'title', 'download_requests', 'download_target', 'request_status', 'release_status',
+  'uncovered_episodes', 'in_flight_episodes', 'release_policy', 'torrent', 'year', 'season', 'episode', 'kind',
+  'tmdbid', 'imdbid', 'resolution', 'seeders', 'size', 'link'];
+const PREVIEW_LABELS = {
+  download_requests: 'Favorites', download_target: 'Target', request_status: 'Request status',
+  release_status: 'Release status', release_policy: 'Release preferences',
+  uncovered_episodes: 'Uncovered episodes', in_flight_episodes: 'In flight',
+};
 
 function cellValue(key, value) {
   if (value === null || value === undefined) return '';
   if (key === 'poster' && typeof value === 'string' && value.startsWith('https://image.tmdb.org/')) {
     return h('img', { class: 'thumb', src: value.replace('/original/', '/w92/'), alt: '', loading: 'lazy' });
   }
-  if (key === 'size' && typeof value === 'number') return `${value.toFixed(1)} GB`;
+  if (key === 'size' && typeof value === 'number') return `${value.toFixed(1)} GiB`;
+  if (key === 'download_requests' && Array.isArray(value)) return h('ul', { class: 'preview-favorites' },
+    value.map((origin) => {
+      const scope = origin.invalid_coordinates ? 'Unknown coordinates'
+        : origin.type === 'Episode' ? `S${origin.season} E${origin.episode}`
+          : origin.type === 'Season' ? `Season ${origin.season}` : origin.type;
+      return h('li', { title: origin.library_name }, scope, origin.user_name ? ` · ${origin.user_name}` : '');
+    }));
+  if (key === 'download_target' && isObject(value)) {
+    if (value.kind === 'movie') return 'Movie';
+    const episodes = value.episodes && value.episodes.length ? ` · Episodes ${value.episodes.join(', ')}` : '';
+    return `Season ${value.season}${episodes}`;
+  }
+  if (key === 'release_policy') return h('details', {}, h('summary', {}, 'Show'),
+    h('pre', { class: 'preview-policy' }, JSON.stringify(value, null, 2)));
+  if (Array.isArray(value) && ['uncovered_episodes', 'in_flight_episodes'].includes(key)) return value.join(', ');
   if (typeof value === 'object') return JSON.stringify(value);
   return String(value);
 }
@@ -1925,7 +2009,7 @@ function renderItemsTable(result, position) {
         kept < result.count ? ` (the first ${kept} can be browsed)` : '', '.'),
       pager),
     h('div', { class: 'table-wrap' }, h('table', { class: 'items' },
-      h('thead', {}, h('tr', {}, columns.map((key) => h('th', {}, key === 'poster' ? '' : key)))),
+      h('thead', {}, h('tr', {}, columns.map((key) => h('th', {}, key === 'poster' ? '' : PREVIEW_LABELS[key] || key)))),
       h('tbody', {}, items.map((item) => h('tr', {},
         columns.map((key) => h('td', { class: `col-${key}` }, cellValue(key, item[key])))))))));
 }

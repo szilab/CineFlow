@@ -136,6 +136,8 @@ class ActionDefinition:  # pylint: disable=too-many-instance-attributes
     # works on the items alone without contacting the module's service, so it
     # is the same action in every module that publishes it
     local: bool = False
+    # semantic action role for dependency validation and the simple editor
+    role: str = ''
 
     def __post_init__(self) -> None:
         if self.input not in INPUT_KINDS:
@@ -181,6 +183,7 @@ class ActionDefinition:  # pylint: disable=too-many-instance-attributes
             'stage': self.effective_stage,
             'local': self.local,
             'overrides': list(self.overrides),
+            'role': self.role,
         }
 
 
@@ -421,6 +424,9 @@ MUST_MATCH = Field(
     'must_match', 'boolean', 'Must match',
     "Drop items that have no match instead of passing them on unchanged.", default=False,
 )
+INCLUDE_SPECIALS = Field(
+    'include_specials', 'boolean', 'Include specials', "Include numbered Season 0 episodes.", default=False,
+)
 
 # query keys shared by the media server modules
 MEDIA_SERVER_QUERY = (
@@ -491,7 +497,7 @@ DELETE_TORRENTS = ActionDefinition(
 )
 ADD_TORRENTS = ActionDefinition(
     'put', 'Add torrents', "Add the item release links to the client.",
-    input=INPUT_DATA, side_effects=True,
+    input=INPUT_DATA, side_effects=True, role='submit',
     fields=(Field('kind_folder', 'boolean', 'Folder by media kind',
                   "Add the media kind (movie or tv) to the download directory, e.g. <directory>/tv. "
                   "Needs a download directory.", default=False),),

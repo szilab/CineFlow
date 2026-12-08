@@ -25,6 +25,10 @@ PREVIEW_LIMIT = 2000    # items of a step kept for paging
 KEPT_TESTS = 5          # finished tests whose pages can still be read
 TEXT_LIMIT = 300
 DEFAULT_TIMEOUT = 180
+REQUEST_PREVIEW_FIELDS = (
+    'title', 'download_requests', 'download_target', 'request_status', 'release_status',
+    'release_policy', 'uncovered_episodes', 'in_flight_episodes', 'catalog_status',
+)
 
 
 def _preview_value(value: Any) -> Any:
@@ -34,7 +38,7 @@ def _preview_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_preview_value(item) for item in list(value)[:10]]
     if isinstance(value, dict):
-        return {str(key): _preview_value(item) for key, item in list(value.items())[:20]}
+        return {str(key): _preview_value(item) for key, item in list(value.items())[:20] if key != 'activation'}
     text = redact_secrets(str(value))
     return text if len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT] + '…'
 
@@ -47,9 +51,17 @@ def preview_output(output: Any, limit: int = PREVIEW_ITEMS) -> dict:
         output = [output]
     if not isinstance(output, list):
         return {'count': 1, 'items': [{'value': _preview_value(output)}]}
-    items = [_preview_value(item) if isinstance(item, dict) else {'value': _preview_value(item)}
-             for item in output[:limit]]
+    items = [_preview_item(item) for item in output[:limit]]
     return {'count': len(output), 'items': items}
+
+
+def _preview_item(item: Any) -> dict:
+    if not isinstance(item, dict):
+        return {'value': _preview_value(item)}
+    if any(key in item for key in REQUEST_PREVIEW_FIELDS[1:]):
+        important = {key: item[key] for key in REQUEST_PREVIEW_FIELDS if key in item}
+        return _preview_value({**important, **item})
+    return _preview_value(item)
 
 
 def _passthrough(inp: Any) -> Any:
@@ -63,7 +75,7 @@ class FlowTest:
     """Runs one test of a flow definition in a background thread."""
 
     def __init__(self, definition: dict, until: int | None = None) -> None:
-        self.flow = Flow('<test>', definition=definition)
+        self.flow = Flow('<test>', definition=definition, preview=True)
         self.until = until
         self.id = uuid4().hex
         self.context = f"test:{self.id[:8]}"
@@ -111,7 +123,7 @@ class FlowTest:
                     self._step_result(index, step, 'failed', None, 'Action not found.', started)
                     return False
                 output = flow._call_action(action=call, inp=inp)  # pylint: disable=protected-access
-                if output is None and step.get('action') == 'get':
+                if flow._retrieval_failed(step, output):  # pylint: disable=protected-access
                     self._step_result(index, step, 'failed', None,
                                       'Retrieval failed; a real run stops here.', started)
                     return False

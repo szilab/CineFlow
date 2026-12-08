@@ -2,8 +2,10 @@
 
 import json
 import time
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, List, Dict
+from cineflow.core.download import media_identity, target_key
 from cineflow.core.logger import log
 from cineflow.utils.misc import has_word
 from cineflow.runtime import debug_directory
@@ -186,7 +188,16 @@ class Tools():  # pylint: disable=too-few-public-methods
         imdbids = set()
         tmdbids = set()
         name_years = set()
+        scoped = {}
         for item in data:
+            if 'download_target' in item or 'download_requests' in item:
+                key = self._scoped_key(item)
+                if key in scoped:
+                    self._merge_scoped(scoped[key], item)
+                else:
+                    scoped[key] = deepcopy(item)
+                    filtered.append(scoped[key])
+                continue
             imdbid = item.get('imdbid')
             if imdbid and imdbid in imdbids:
                 log(f"Item '{item.get('title')}' ({item.get('year')}) [{item.get('imdbid')}] is a duplicate.")
@@ -207,3 +218,23 @@ class Tools():  # pylint: disable=too-few-public-methods
             if all(title_year):
                 name_years.add(title_year)
         return filtered
+
+    @staticmethod
+    def _scoped_key(item: dict) -> tuple:
+        if 'download_target' in item:
+            return 'target', target_key(item), item.get('link')
+        identity = media_identity(item, item.get('kind', 'tv')) or ('jellyfin', item.get('jellyfinid'))
+        return 'request', identity, item.get('request_server'), item.get('request_season')
+
+    @staticmethod
+    def _merge_scoped(current: dict, item: dict) -> None:
+        if 'download_requests' not in item:
+            return
+        for origin in item['download_requests']:
+            if origin not in current.setdefault('download_requests', []):
+                current['download_requests'].append(origin.copy())
+        libraries = current.get('request_libraries', []) + item.get('request_libraries', [])
+        current['request_libraries'] = list(dict.fromkeys(libraries))
+        for episode, activations in item.get('authorized_by', {}).items():
+            authorized = current.setdefault('authorized_by', {})
+            authorized[episode] = sorted(set(authorized.get(episode, []) + activations))

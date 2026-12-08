@@ -273,12 +273,13 @@ The top box of the flow page holds everything that belongs to the whole flow:
   - **Priority**: *Low*, *Medium* or *High*, written as `priority` 100, 10
     or 1 (lower runs first in sequential mode). Hand-written numbers are shown
     as *High* up to 5, *Medium* up to 50 and *Low* above;
-- below them, while a Library or Jackett step uses them, the flow settings
-  those modules share, side by side with their labels above them: the
-  *Library folder* inside the export directory (default the media kind; the
-  field shows the full export path in front of the folder name, and a flow of
-  both kinds says which folder each kind goes to) and the *Release preference*
-  as numbered word labels (see [CONFIGURATION.md](CONFIGURATION.md#flow-settings));
+- the **Library folder** shows the export path and the folder used by each
+  media kind;
+- **Release preferences** shows shared settings and optional **Movies** and
+  **TV series** overrides. Set ordered ranking rules separately from hard
+  limits. Empty fields inherit, and **Clear inherited ranking** saves an
+  explicit empty list. The legacy shared word list remains under **More
+  options**. See [release preferences](CONFIGURATION.md#release-preferences-by-media-kind).
 - bottom right, the *Save*, *Run*, *Test* and *Delete* buttons. *Save* writes
   the YAML file and reloads the flow at once; *Run* starts one run in the
   background (save first); *Test* runs the flow with real data but **without
@@ -288,27 +289,18 @@ The top box of the flow page holds everything that belongs to the whole flow:
 
 Below the header the flow is shown as three columns:
 
-1. **Sources**: where the items come from. *+ Add a source* only asks for
-   the module (grouped by module category), because every module has one way
-   to collect items. At the top of the settings of a source, *Add data from*
-   has a three-way switch per service that looks up every item of the source
-   (for example release links from Jackett or the title in your language from
-   TMDb): *Off*, *On* (add the data when the item is found) or *Must* (also
-   drop the items that are not found; `must_match: true`). Only set-up modules of another category than the source
-   are offered, so a Jellyfin source gets no Plex switch; a service the flow
-   already uses stays listed so it can be switched off. The data is added in
-   the order of the module list (TMDb before Jackett); the source card lists
-   the services. With several sources the items are merged into one list and
-   duplicates are removed automatically.
-2. **Filters** (optional): keep only the items you want, for example
-   *Not in Jellyfin*, *Exclude by ID*, *Filter by field* (one or more
-   conditions such as "the release name contains HUN" or "at least 40
-   seeders", combined with and/or) or *Next season to
-   download* (TV), or
-   add data to the items left, e.g. the release of the chosen season from
-   Jackett. These steps run in their order, after the merge.
-3. **Actions**: what happens with the items, for example *Add torrents* or
-   *Export to library*. Every action gets the filtered items.
+1. **Sources** collect items. Use **Add metadata step** to add an explicit
+   lookup for one source. With several sources, the editor merges their
+   items before processing. Existing source enrichment steps appear as
+   individual cards in their saved order.
+2. **Processing** filters items, looks up metadata, resolves download
+   targets and finds releases. Use **Choose what to download** after
+   **Jellyfin download favorites** and before **Find releases**. For the
+   legacy series workflow use **Next season to download** before **Find
+   releases**. Invalid input order is shown on the step where it matters.
+3. **Actions** act on the processing result. **Export Jellyfin request
+   catalog** adds aired episode placeholders. **Add torrents** submits the
+   chosen releases.
 
 The *+* buttons only offer actions that fit the column. Click a card to open
 its few options on the right; click it again or *✕* to close them. Options
@@ -319,10 +311,12 @@ Library fields of Jellyfin and Plex steps are a *Libraries* choice: *All*,
 *Only* or *All except*, with one or more libraries picked from the server.
 It writes `parentLibrary` (one name or a list) and `isInverse` into the step,
 so excluding what is already on the media server except the CineFlow
-libraries is *Not in Jellyfin* with *All except* and those libraries. An action may list module settings to show on its step (`overrides`): empty
-means the module value, shown as *inherit (…)*, and a value is stored as the
-step's override in `config`. The Jackett source step shows *Minimum seeders*,
-*Resolution* and *Maximum size* this way; its include and exclude words are
+libraries is *Not in Jellyfin* with *All except* and those libraries.
+**Jellyfin download favorites** takes explicitly selected request libraries
+and users. **Choose what to download** takes separate real-media libraries.
+Jackett source and release lookup cards show the effective limits, including
+which settings are inherited and which override them. Clearing a step value
+restores inheritance. The Jackett source's include and exclude words are
 under *More options*. The module is shown at the top right of the step panel, green
 when it is ready and red when it still needs settings; click it to open the
 module settings. A step keeps showing a module setting only when its YAML
@@ -331,12 +325,11 @@ already overrides it, or when a required step-level value is missing, with
 warnings from the backend validator while you type, and a card whose module
 has no complete settings shows *set up*.
 
-Step names, inputs and the merge step are written automatically and step
-names are not shown (they appear in test runs and logs), so there is nothing
-to wire: the sources and their data steps first, then the merge
-(`tools.remove_duplicates` with the list of sources), the filters with
+The editor writes step names, inputs and the merge step automatically. It
+writes the sources and their metadata steps first, then the merge
+(`tools.remove_duplicates` with the list of sources), then processing with
 `input: previous`, the first action with `input: previous` and further
-actions with a `{{name}}` reference to the last filter. A test run shows the
+actions with a `{{name}}` reference to the last processing step. A test run shows the
 item count on each card (for *Both*, the movie and TV counts).
 
 A flow that does not have this shape, for example one with a second source
@@ -367,7 +360,9 @@ result, item count and duration, a table of its items 25 to a page
 pager browses up to 2000 items per step; the pages are read from the server,
 which keeps the last five test results, so after a restart the test must be
 run again to page. A test is stopped after
-three minutes; at most two run at the same time.
+three minutes. At most two run at the same time. Request previews show
+favorite origins, the planned scope, effective release preferences and any
+outstanding episodes. Test runs leave the request journal untouched.
 
 The execution mode is set with `execution` in `config.yaml`. A validation
 report of everything and a `config.yaml` export without secrets are still
@@ -395,8 +390,8 @@ It never contacts services, starts workers or creates files. It checks:
   input shapes per action.
 
 Each issue has a level, a path such as `steps.2.config.limit`, a message and a
-code. When the runtime loads a flow file it logs these findings as warnings;
-it does not refuse to run flows that worked before.
+code. The runtime blocks scoped download flows with invalid dependencies. For
+legacy TV flows it warns when choosing a season discards an early release.
 
 ## Backups and storage
 

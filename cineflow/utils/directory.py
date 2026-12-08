@@ -5,13 +5,14 @@ import shutil
 import time
 import re
 import json
+from xml.etree.ElementTree import Element, SubElement, tostring
 from uuid import uuid4
 from threading import Lock
 from pathlib import Path
 from cineflow.utils.image import ImageHandler
 from cineflow.core.bases.worker import WorkerBase
 from cineflow.core.logger import log
-from cineflow.utils.misc import sanitize_path
+from cineflow.utils.misc import sanitize_path, series_info
 from cineflow.runtime import export_directory
 from cineflow.utils.video import placeholder_video, release_profile
 
@@ -24,6 +25,7 @@ class DirectoryHandler:
     BACKUP_PREFIX = '.cineflow-backup-'
     TRANSACTION_PREFIX = '.cineflow-txn-'
     TRASH_DIRECTORY = '.cineflow-trash'
+    CATALOG_MANIFEST = '.cineflow-catalog.json'
     _locks: dict[Path, Lock] = {}
     _locks_guard = Lock()
 
@@ -82,6 +84,9 @@ class DirectoryHandler:
         """
         item_path = self._item_path(item)
         with self._lock:
+            if (item_path / self.CATALOG_MANIFEST).is_file():
+                log(f"Catalog item '{item}' retains its existing Jellyfin paths.", level='WARNING')
+                return False
             stage_path = self._path / f"{self.STAGE_PREFIX}{uuid4().hex}"
             try:
                 stage_path.mkdir()
@@ -125,10 +130,144 @@ class DirectoryHandler:
                 log(f"Failed to import data: {e}", level='DEBUG')
         return {}
 
+    def publish_catalog(self, item: str, media: dict, aired: dict, poster=None) -> str:
+        """Create or extend a TV catalog without replacing existing Jellyfin paths."""
+        with self._lock:
+            item_path = self._catalog_path(item, media['tmdbid'])
+            created = not item_path.exists()
+            target = self._path / f"{self.STAGE_PREFIX}{uuid4().hex}" if created else item_path
+            if created:
+                target.mkdir()
+            try:
+                self._extend_catalog(target, item_path.name, media, aired)
+                if poster and not any(target.glob('cover.*')) and (image := poster()):
+                    image.save(str(target))
+                    self._sync_file(target / image.filename)
+                if created:
+                    self._sync_directory(target)
+                    os.replace(target, item_path)
+                    self._sync_directory(self._path)
+            finally:
+                if created:
+                    self._remove_tree(target)
+            return item_path.name
+
+    def _catalog_path(self, item: str, tmdb_id) -> Path:
+        matches = []
+        for directory in self._path.iterdir():
+            if directory.is_symlink() or not directory.is_dir() or self._is_internal_directory(directory):
+                continue
+            metadata = directory / 'data.json'
+            if metadata.is_symlink() or not metadata.is_file():
+                continue
+            record = json.loads(metadata.read_text(encoding='utf-8'))
+            if isinstance(record, dict) and str(record.get('tmdbid')) == str(tmdb_id):
+                matches.append(directory)
+        if len(matches) > 1:
+            raise ValueError(f"Multiple catalog directories share TMDb ID {tmdb_id}.")
+        if (self._path / item).is_symlink():
+            raise ValueError("A catalog directory cannot be a symlink.")
+        return matches[0] if matches else self._item_path(item)
+
+    def _extend_catalog(self, path: Path, item: str, media: dict, aired: dict) -> None:
+        manifest_path = path / self.CATALOG_MANIFEST
+        current = self._catalog_json(manifest_path)
+        if current and (current.get('version') != 1 or str(current.get('tmdbid')) != str(media['tmdbid'])):
+            raise ValueError("The catalog manifest has a conflicting identity or version.")
+        prior = self._catalog_json(path / 'data.json')
+        if prior.get('tmdbid') and str(prior['tmdbid']) != str(media['tmdbid']):
+            raise ValueError("The existing catalog directory has a conflicting TMDb identity.")
+        if not current:
+            current = {'version': 1, 'tmdbid': media['tmdbid'], 'episodes': {}}
+            self._write_json(manifest_path, current)
+        self._write_catalog_bytes(path / 'data.json', json.dumps({**prior, **media, 'directory': item}).encode())
+        file_prefix = re.split(r'[\(\[]', item, maxsplit=1)[0].strip() or 'Episode'
+        self._write_nfo(path / 'tvshow.nfo', 'tvshow', title=media['title'], tmdbid=media['tmdbid'],
+                        year=media.get('year'))
+        if not isinstance(current.get('episodes'), dict):
+            raise ValueError("Invalid catalog episode manifest.")
+        episodes = current['episodes'].copy()
+        for season, season_records in sorted(aired.items()):
+            if season_records:
+                self._extend_season(path, file_prefix, season, season_records, episodes)
+        if episodes != current['episodes']:
+            self._write_json(manifest_path, {**current, 'episodes': episodes})
+
+    def _extend_season(self, path: Path, title: str, season: int, records: list, episodes: dict) -> None:
+        folder = path / f"Season {season:02d}"
+        if folder.is_symlink():
+            raise ValueError("A catalog season folder cannot be a symlink.")
+        folder.mkdir(exist_ok=True)
+        catalog_names = self._existing_episodes(folder, season)
+        for entry in records:
+            number = entry['number']
+            coordinate = f'{season}:{number}'
+            basename = f"{title} S{season:02d}E{number:02d}"
+            previous = Path(episodes[coordinate]) if coordinate in episodes else None
+            video = catalog_names.get(number, folder / f"{basename}.disc")
+            if previous and len(previous.parts) == 2 and previous.parent.name == folder.name:
+                old = folder / previous.name
+                if old.suffix.lower() == '.disc' or old.is_file():
+                    video = old
+            episodes[coordinate] = video.relative_to(path).as_posix()
+            if video.suffix.lower() == '.disc':
+                self._write_nfo(video.with_suffix('.nfo'), 'episodedetails', title=entry.get('name'),
+                                season=season, episode=number, aired=entry.get('air_date'),
+                                tmdbid=entry.get('tmdbid'))
+                self._write_catalog_bytes(video, b'')
+
+    @staticmethod
+    def _catalog_json(path: Path) -> dict:
+        if path.is_symlink():
+            raise ValueError("Catalog metadata cannot be a symlink.")
+        if not path.exists():
+            return {}
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid catalog metadata.")
+        return data
+
+    @staticmethod
+    def _existing_episodes(path: Path, season: int) -> dict:
+        found = {}
+        for file in sorted(path.iterdir()):
+            if file.suffix.lower() not in ('.mkv', '.disc') or file.is_symlink() or not file.is_file():
+                continue
+            info = series_info(file.stem) or {}
+            if info.get('season') == season and info.get('episode') is not None:
+                found.setdefault(info['episode'], file)
+        return found
+
+    def _write_nfo(self, path: Path, root: str, **fields) -> None:
+        tree = Element(root)
+        for key, value in fields.items():
+            if value is not None:
+                SubElement(tree, key).text = str(value)
+        self._write_catalog_bytes(path, tostring(tree, encoding='utf-8', xml_declaration=True))
+
+    def _write_catalog_bytes(self, path: Path, content: bytes) -> None:
+        if path.is_symlink():
+            raise ValueError("A catalog file cannot be a symlink.")
+        if path.is_file() and path.read_bytes() == content:
+            return
+        temporary = path.with_name(f".cineflow-file-{uuid4().hex}")
+        try:
+            with temporary.open('xb') as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            self._sync_directory(path.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def remove(self, item: str) -> bool:
         """Atomically hide an item before permanently deleting its files."""
         item_path = self._item_path(item)
         with self._lock:
+            if (item_path / self.CATALOG_MANIFEST).is_file():
+                log(f"Catalog item '{item}' requires explicit catalog cleanup.", level='WARNING')
+                return False
             return self._remove_path(item_path=item_path)
 
     def cleanup(self) -> None:
@@ -147,6 +286,8 @@ class DirectoryHandler:
             kept = 0
             for item in dir_list:
                 try:
+                    if (item / self.CATALOG_MANIFEST).is_file():
+                        continue
                     file_age = time.time() - item.stat().st_ctime
                     if kept >= self.max_item_count or file_age > self.max_item_age * 86400:
                         log(f"Found expired or excess item: {item}")

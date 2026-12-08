@@ -45,6 +45,7 @@ Everything CineFlow keeps lives in one application folder, `CINEFLOW_HOME`:
 │   └── .cineflow/      GUI session secret
 ├── library/            default export directory, see below
 ├── debug/              files of the tools data_export / data_import actions
+├── downloads.sqlite3   favorite fulfillment and download reservations
 └── cachedb.sqlite3     cache of service responses
 ```
 
@@ -153,13 +154,13 @@ jackett:
   token: API_KEY
   min_seeders: 10        # skip releases with fewer seeders (0: no limit)
   resolution: 1080p      # keep only this resolution (empty: any)
-  size_limit_gb: 26      # skip larger releases (0: no limit)
+  size_limit_gb: 26      # skip releases above 26 GiB (0: no limit)
 ```
 
 `min_seeders`, `resolution` and `size_limit_gb` filter every Jackett result,
 both when collecting releases (`get`) and when looking them up for items
 (`enrich`). A step may override them in its `config`; the GUI shows them on
-every Jackett source step with the module value as the default.
+Jackett sources and Find releases with their effective inherited values.
 
 Indexers return one page per search (about 50–100 releases each) and Jackett
 does not page further, so a blank search only reaches the releases of the
@@ -358,10 +359,10 @@ tracker URL or seeder-count changes alone do not refresh it.
 Every exported item keeps its data in a `data.json` file of its folder. The
 `enrich` action of the library adds that data (e.g. the release, the resolution
 and the TMDb/IMDb IDs) to the items of an other source, such as the Jellyfin
-favorites of the exported library: in the flow editor it is offered under
-*Add data from* of a source step. Items match by TMDb or IMDb ID, else by title
-and year; the item's own values win, and `must_match: true` drops the items
-not in the library.
+favorites of the exported library. Add **Enrich with Library** as a
+processing step. Items match by TMDb or IMDb ID, then by title and year.
+Existing item values win, and `must_match: true` drops items missing from
+the library.
 
 Each exported video file gets the publish time as its modification time.
 Jellyfin derives "Date added" from these timestamps, so sorting the library by
@@ -474,9 +475,8 @@ names.
 
 ## TV Series
 
-The media kind is a flow setting: `kind: movie` (default) or `kind: tv` at the
-top of the flow file. The flow passes it to every module it calls, so all steps
-of a flow handle the same kind; use separate flows for movies and series. A
+The media kind is set at the top of each flow. Use `kind: movie` (default),
+`kind: tv`, or `kind: both` for independent movie and TV passes. A
 `kind` in a module section of `config.yaml` or on a step is not a setting and
 has no effect. With `kind: tv`:
 
@@ -485,10 +485,13 @@ has no effect. With `kind: tv`:
   parses release names such as `Show.S01E02`, `Show.2019.S03` or
   `Show Season 2` into `title`, optional `year`, `season` and `episode`;
   `season_pack_only` (default `true`) drops single-episode releases;
-- Jellyfin queries `Series` items, Plex queries shows;
+- the legacy Jellyfin source queries `Series` items. Jellyfin download favorites
+  can also collect `Season` and `Episode` favorites from designated request
+  libraries. Plex queries shows;
 - Transmission and qBittorrent parse series names of their torrents;
-- the library exports `Show (Year) [tmdbid-N]/Season NN/Show SNNE01.mkv`, so a
-  media server recognizes the placeholder as a series.
+- the legacy library export writes `Show (Year) [tmdbid-N]/Season NN/Show SNNE01.mkv`.
+  The Jellyfin request catalog adds one native placeholder per known aired episode
+  and keeps previously exported paths.
 
 A series item may have no year when it comes from a release name; title
 matching then ignores the unknown year. A `kind: tv` flow writes to the `tv`
@@ -497,8 +500,7 @@ library folder by default, so series stay apart from movies. Mature episode trac
 
 ## Flow settings
 
-Two settings belong to the flow rather than to a module, because the steps of
-one flow must agree on them:
+Library paths and release ranking can be shared by steps in the same flow.
 
 ```yaml
 name: Import media to library
@@ -523,10 +525,58 @@ steps: ...
   replaces an exported item only with a better-ranked release. Jackett and the
   library steps of the flow use it.
 
-These come only from the flow: the same keys in the `library` or `jackett`
+These come only from the flow. The same keys in the `library` or `jackett`
 section of `config.yaml`, in an instance or in a step `config` have no
 effect, and `cineflow validate` warns about them like about any unknown
-setting. In the GUI both are in the flow header.
+setting. The GUI shows the library folder in the flow header and the legacy
+word list under **Release preferences → Shared → More options**.
+
+### Release preferences by media kind
+
+`release_preferences` is optional. A flow can define `default` values and
+override individual fields under `movie` or `tv`. An absent ranking inherits
+the shared list, then the existing `search_preference` list. A ranking defined
+for one kind replaces the full inherited list. Use `rank: []` to clear it.
+
+```yaml
+kind: both
+search_preference: [HUN]
+release_preferences:
+  movie:
+    rank:
+      - {field: word, value: HUN}
+      - {field: resolution, value: 2160p}
+      - {field: dynamic_range, value: HDR}
+  tv:
+    rank:
+      - {field: word, value: HUN}
+      - {field: resolution, value: 1080p}
+      - {field: codec, value: HEVC}
+    prefer_smaller: true
+    limits:
+      max_episode_gib: 3
+      max_season_pack_gib: 24
+```
+
+Ranking rules evaluate `word`, `resolution`, `source`, `dynamic_range`, or
+`codec` in order. The first rule that differs decides. With
+`prefer_smaller: true`, a smaller known size wins a tie. TV's optional
+`pack_order: episodes` prefers episode releases for a complete season.
+Without it, a valid season pack is tried first.
+
+The `limits` map can set `min_seeders`, `resolution`, `max_release_gib`,
+`max_episode_gib`, and `max_season_pack_gib`. Size limits apply to the whole
+torrent, including any episode range. A release with unknown size is
+ineligible when a size limit applies. Zero disables a size or seed limit.
+`resolution: any` clears an inherited resolution requirement. An unavailable
+preference can fall back to a lower-ranked release if it still meets all
+limits and covers the requested items.
+
+Jackett reads module settings, named instance settings, shared flow policy,
+per-kind flow policy, step overrides and environment settings in increasing
+priority. Library exports use release ranking to evaluate upgrades.
+Without a new policy for a media kind, its legacy ranking and limits continue
+to apply.
 
 ## Validation
 

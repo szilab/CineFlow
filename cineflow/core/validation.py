@@ -10,13 +10,16 @@ import re
 from typing import Any
 
 from cineflow.core import catalog
+from cineflow.core.release_preferences import preference_issues
 from cineflow.core.schema import (
     FLOW_SETTINGS, FLOW_KINDS, Issue, error, warning, has_errors, validate_fields, validate_value, get_path,
+    flow_media_kind, run_kinds,
 )
 
 EXECUTION_MODES = ('parallel', 'sequential')
 CONFIG_ROOT_KEYS = ('execution', 'instances')
-FLOW_KEYS = ('name', 'description', 'version', 'enabled', 'delay', 'priority', 'kind', *FLOW_SETTINGS, 'steps')
+FLOW_KEYS = ('name', 'description', 'version', 'enabled', 'delay', 'priority', 'kind',
+             *FLOW_SETTINGS, 'release_preferences', 'steps')
 STEP_KEYS = ('name', 'module', 'action', 'instance', 'input', 'config')
 INSTANCE_ID = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}$')
 
@@ -159,6 +162,113 @@ def _reference(value: Any) -> str | None:
     if isinstance(value, str) and value.startswith('{{') and value.endswith('}}'):
         return value.strip('{}').strip()
     return None
+
+
+def _step_capabilities(source: Any, outputs: dict) -> set:
+    if isinstance(source, dict):
+        source = source.get('data')
+    if isinstance(source, list):
+        names = (_reference(value) or value for value in source if isinstance(value, str))
+        return set().union(*(outputs.get(name, set()) for name in names))
+    if source == 'previous':
+        return outputs.get('latest', set()).copy()
+    return outputs.get(_reference(source), set()).copy()
+
+
+def _check_dependencies(role: str, kind: str, caps: set, path: tuple) -> list[Issue]:  # noqa: C901
+    if role == 'next_season' and kind == 'tv':
+        if 'request' in caps:
+            return [error(path, "Use Choose what to download to resolve scoped Jellyfin favorites.",
+                          'download_order')]
+        if 'release' in caps:
+            return [warning(path, "Choosing a new season discards the earlier release. Find releases afterward.",
+                            'download_order')]
+    if role == 'plan_download' and 'request' not in caps:
+        return [error(path, "Choose what to download takes items from Jellyfin download favorites.", 'download_order')]
+    if role in ('find_release', 'legacy_release') and 'request' in caps:
+        return [error(path, "Choose what to download before finding releases for Jellyfin favorites.",
+                      'download_order')]
+    if role == 'find_release' and kind == 'tv' and not caps & {'target', 'exact_target'}:
+        return [error(path, "Choose a season or episode before finding TV releases.", 'download_order')]
+    if role == 'catalog_export' and kind == 'tv' and 'catalog' not in caps:
+        return [error(path, "Look up metadata with Include episode catalog enabled before exporting requests.",
+                      'download_order')]
+    if role == 'plan_download' and kind == 'tv' and 'catalog' not in caps:
+        return [error(path, "Look up metadata with Include episode catalog enabled before resolving TV favorites.",
+                      'download_order')]
+    if role == 'submit':
+        if caps & {'request', 'exact_target'}:
+            return [error(path, "Resolve the Jellyfin request and find releases before adding torrents.",
+                          'download_order')]
+        if 'target' in caps:
+            return [warning(path, "Add Find releases after the season choice to submit a matching torrent.",
+                            'download_order')]
+    return []
+
+
+def _output_capabilities(role: str, stage: str, kind: str, caps: set, config: Any) -> set:
+    if stage == 'source':
+        return {'request'} if role == 'favorite_requests' else {'release'} if role == 'release_source' else set()
+    if role == 'next_season' and kind == 'tv':
+        return caps - {'release'} | {'target'}
+    if role == 'plan_download':
+        return caps - {'request', 'release'} | {'exact_target'}
+    if role in ('find_release', 'legacy_release'):
+        return caps - {'target', 'exact_target'} | {'release'}
+    if role == 'metadata' and isinstance(config, dict) and config.get('include_episodes') is True:
+        return caps | {'catalog'}
+    return caps
+
+
+def _library_scopes(step: dict) -> set:
+    inp = step.get('input')
+    query = inp.get('query') if isinstance(inp, dict) else None
+    names = query.get('parentLibrary') if isinstance(query, dict) else None
+    if not isinstance(names, list):
+        names = [names]
+    instance = step.get('instance')
+    scope = instance if isinstance(instance, str) else 'jellyfin'
+    return {('library', scope, name)
+            for name in names if isinstance(name, str) and name.strip()}
+
+
+def _scope_issues(role: str, step: dict, caps: set, path: tuple) -> list[Issue]:
+    if role not in ('favorite_requests', 'plan_download'):
+        return []
+    libraries = _library_scopes(step)
+    at = (*path, 'query', 'parentLibrary')
+    if not libraries:
+        return [error(at, "Select the Jellyfin libraries explicitly.", 'library_scope')]
+    if role == 'plan_download' and libraries & caps:
+        return [error(at, "Request libraries and real media libraries overlap.", 'library_scope')]
+    return []
+
+
+def dependency_issues(steps: list, flow_kind: str) -> list[Issue]:
+    """Track dependencies through named inputs independently in each media pass."""
+    issues = []
+    declarations = []
+    for step in steps:
+        definition = catalog.definition(step.get('module')) if isinstance(step, dict) else None
+        declarations.append(definition.action(step.get('action')) if definition else None)
+    for kind in run_kinds(flow_kind):
+        outputs = {}
+        for index, (step, action) in enumerate(zip(steps, declarations)):
+            if not isinstance(step, dict):
+                continue
+            caps = _step_capabilities(step.get('input'), outputs)
+            if action:
+                path = ('steps', index, 'input')
+                role = action.role
+                issues.extend(_check_dependencies(role, kind, caps, path))
+                issues.extend(_scope_issues(role, step, caps, path))
+                caps = _output_capabilities(role, action.effective_stage, kind, caps, step.get('config'))
+                if role == 'favorite_requests':
+                    caps.update(_library_scopes(step))
+            outputs['latest'] = caps
+            if isinstance(step.get('name'), str):
+                outputs[step['name']] = caps
+    return list(dict.fromkeys(issues))
 
 
 def _data_source_issues(source: Any, path: tuple, index: int, earlier: list[str]) -> list[Issue]:
@@ -319,6 +429,7 @@ def validate_flow(flow: Any, config: dict | None = None) -> list[Issue]:  # noqa
     for flow_key, setting in FLOW_SETTINGS.items():
         if flow.get(flow_key) not in (None, '', []):
             issues.extend(validate_value(setting.field, flow[flow_key], (flow_key,)))
+    issues.extend(preference_issues(flow.get('release_preferences')))
     steps = flow.get('steps')
     if not isinstance(steps, list) or not steps:
         return issues + [error(('steps',), "A flow needs at least one step.", 'required')]
@@ -327,6 +438,8 @@ def validate_flow(flow: Any, config: dict | None = None) -> list[Issue]:  # noqa
         issues.extend(_step_issues(step, index, earlier, config))
         if isinstance(step, dict) and isinstance(step.get('name'), str) and step['name']:
             earlier.append(step['name'])
+    if kind := flow_media_kind(flow):
+        issues.extend(dependency_issues(steps, kind))
     return issues
 
 

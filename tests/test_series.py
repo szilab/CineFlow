@@ -426,3 +426,44 @@ def test_jellyfin_next_season_lists_the_missing_episodes_of_an_airing_season() -
     assert [(entry["season"], entry["wanted_episodes"]) for entry in result] == [(1, [3, 4])]
     # nothing missing and nothing watched: no season to download yet
     assert client.next_season([{**item, "seasons_aired": {1: 2}}]) == []
+
+
+@pytest.mark.parametrize("client_class, submit, param", [
+    (Transmission, "_rpc_request", "filename"),
+    (QBittorrent, "_api_request", "urls"),
+])
+def test_season_change_requires_a_fresh_selection(client_class, submit, param) -> None:
+    old = "magnet:?xt=urn:btih:" + "a" * 40
+    new = "magnet:?xt=urn:btih:" + "b" * 40
+    source = {"title": "Dark", "tmdbid": 7, "seasons_aired": {1: 1, 2: 2}}
+    jellyfin = jellyfin_tv({"u1": [episode(1, 1, True)], "u2": []})
+    jackett = season_releases()
+    jackett._handler = Mock()
+    jackett._handler.get.return_value = SimpleNamespace(status=200, data={"Results": [
+        {"Title": "Dark.S01.1080p", "MagnetUri": old, "Seeders": 10},
+        {"Title": "Dark.S02.1080p", "MagnetUri": new, "Seeders": 9},
+    ]})
+    client = client_class(config={"url": "http://client.invalid", "kind": "tv"})
+    send = Mock(return_value={"torrent-added": {"hashString": "test"}, "success_count": 1})
+    setattr(client, submit, send)
+
+    early = jackett.enrich([source])
+    target, = jellyfin.next_season(early)
+    assert target["season"] == 2 and "link" not in target
+    assert early[0]["link"] == old
+    client.put([{**target, "link": old}])
+    send.assert_not_called()
+
+    chosen, = jackett.enrich([{**target, "link": old}])
+    assert chosen["link"] == new
+    client.put([{**chosen, "link": old}])
+    send.assert_not_called()
+    client.put([chosen])
+    assert (send.call_args.kwargs.get("params") or send.call_args.kwargs["data"])[param] == new
+
+    jackett._handler.get.return_value = SimpleNamespace(status=503, data=None)
+    pending, = jackett.enrich([chosen])
+    assert "link" not in pending
+    assert pending["release_status"] == "lookup unavailable"
+    client.put([pending])
+    assert send.call_count == 1

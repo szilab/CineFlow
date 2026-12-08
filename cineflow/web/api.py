@@ -18,6 +18,7 @@ from typing import Any, Callable
 import yaml
 
 from cineflow.core import catalog, preview, store, validation
+from cineflow.core.release_preferences import LIMIT_FIELDS, POLICY_FIELDS
 from cineflow.core.config import Config
 from cineflow.core.logger import log, recent_logs
 from cineflow.core.schema import FLOW_SETTINGS, has_errors
@@ -256,6 +257,10 @@ class Api:
                  'modules': list(setting.modules), 'kind_default': setting.kind_default}
                 for key, setting in FLOW_SETTINGS.items()
             ],
+            'release_preferences': {
+                'fields': [field.to_dict() for field in POLICY_FIELDS],
+                'limits': [field.to_dict() for field in LIMIT_FIELDS],
+            },
             'export_directory': str(export_directory(_library_root(self._config()))),
             'default_export_directory': str(application_root() / 'library'),
         }

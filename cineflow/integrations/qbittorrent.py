@@ -11,7 +11,7 @@ from cineflow.core.schema import (
 )
 from cineflow.core.logger import log
 from cineflow.utils.misc import release_parsers
-from cineflow.utils.torrent import link_hash
+from cineflow.utils.torrent import link_hash, magnet_hash
 
 
 class QBittorrent(TorrentClientBase):
@@ -86,16 +86,29 @@ class QBittorrent(TorrentClientBase):
             return []
         return self._map_torrents(items=response, query=query)[:self._limit]
 
-    def put(self, data: List[Dict]) -> List[Dict]:
-        """Add torrent URLs to the qBittorrent download list."""
-        if not data:
-            log("No data provided to add to qBittorrent.", level='MSG')
-            return data
-        for media in data:
-            if params := self._prepare_params(media=media):
-                response = self._api_request('POST', 'api/v2/torrents/add', data=params, form=True)
-                self._handle_response(media=media, response=response)
-        return data
+    def _add_torrent(self, media: dict, params: dict) -> None:
+        response = self._api_request('POST', 'api/v2/torrents/add', data=params, form=True)
+        self._handle_response(media=media, response=response)
+
+    def _claim_locator(self, params: dict, batch: str) -> str:
+        if torrent_hash := magnet_hash(params['urls']):
+            return torrent_hash
+        tag = f"cineflow-{batch}"
+        params['tags'] = ','.join(filter(None, (params.get('tags'), tag)))
+        return f"tag:{tag}"
+
+    def _claim_present(self, locator: str) -> bool | None:
+        by_tag = locator.startswith('tag:')
+        query = f"tag={locator[4:]}" if by_tag else f"hashes={locator}"
+        result = self._api_request('GET', f'api/v2/torrents/info?{query}')
+        if not isinstance(result, list) or any(not isinstance(torrent, dict) for torrent in result):
+            return None
+        if not result:
+            return False
+        if by_tag:
+            tags = {tag.strip() for row in result for tag in str(row.get('tags', '')).split(',')}
+            return True if locator[4:] in tags else None
+        return True if any(str(row.get('hash')).lower() == locator.lower() for row in result) else None
 
     def check_connection(self) -> dict:
         """Test the WebAPI login and a version request."""

@@ -71,6 +71,26 @@ def _first(patterns: tuple, text: str) -> str | None:
     return next((key for key, pattern in patterns if re.search(pattern, text)), None)
 
 
+def release_traits(release: str | None, resolution: str | None = None) -> dict:
+    """Report only traits evidenced by the release name or explicit resolution."""
+    name = str(release or '').lower()
+    size = (resolution or '').lower()
+    hdr = _first(DYNAMIC_RANGE_PATTERNS, name)
+    if hdr == 'dv' and _first(DYNAMIC_RANGE_PATTERNS[1:2], name):
+        hdr = 'dv-hdr10'
+    sources = (
+        ('remux', r'\bremux\b'), ('bluray', r'\bblu[ ._-]?ray\b'),
+        ('web-dl', r'\bweb[ ._-]?dl\b'), ('webrip', r'\bweb[ ._-]?rip\b'),
+        ('hdtv', r'\bhdtv\b'), ('dvd', r'\bdvd(?:rip)?\b'),
+    )
+    return {
+        'resolution': size if size in RESOLUTIONS else next((key for key in RESOLUTIONS if key in name), None),
+        'codec': _first(CODEC_PATTERNS, name),
+        'dynamic_range': hdr or ('sdr' if re.search(r'\bsdr\b', name) else None),
+        'source': _first(sources, name),
+    }
+
+
 def _dynamic_range(name: str, codec: str | None) -> str:
     """Return sdr, hdr10, hlg, dv (Dolby Vision only) or dv-hdr10."""
     found = _first(DYNAMIC_RANGE_PATTERNS, name) or 'sdr'
