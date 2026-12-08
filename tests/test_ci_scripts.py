@@ -4,6 +4,10 @@ import shutil
 import stat
 import subprocess
 
+import pytest
+
+pytestmark = pytest.mark.skipif(os.name == 'nt', reason='POSIX shell script tests require POSIX executables')
+
 
 def _run_docker_build_script(
     tmp_path, *, push_failures: int, github_ref: str = "refs/heads/main"

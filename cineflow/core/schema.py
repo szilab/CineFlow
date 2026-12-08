@@ -8,7 +8,7 @@ so adding a module or action needs no frontend change.
 
 import os
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -299,8 +299,10 @@ def validate_value(spec: Field, value: Any, path: tuple) -> list[Issue]:  # noqa
         parts = urlsplit(str(value))
         if parts.scheme not in ('http', 'https') or not parts.netloc:
             return [error(path, "Expected an http:// or https:// URL.", 'format')]
-    if kind == 'path' and (Path(str(value)).is_absolute() or '..' in Path(str(value)).parts):
-        return [error(path, "Expected a relative path inside the export directory.", 'format')]
+    if kind == 'path':
+        posix, windows = PurePosixPath(str(value)), PureWindowsPath(str(value))
+        if posix.is_absolute() or windows.anchor or '..' in posix.parts or '..' in windows.parts:
+            return [error(path, "Expected a relative path inside the export directory.", 'format')]
     if kind in ('integer', 'number'):
         if spec.minimum is not None and value < spec.minimum:
             return [error(path, f"Must be at least {spec.minimum:g}.", 'range')]

@@ -1,7 +1,5 @@
 """Runtime paths: everything lives below one application root (CINEFLOW_HOME)."""
 
-from pathlib import Path
-
 from cineflow import runtime
 
 
@@ -33,6 +31,17 @@ def test_windows_root_is_below_appdata(tmp_path, monkeypatch) -> None:
     assert runtime.application_root() == tmp_path / "cineflow"
 
 
+def test_frozen_windows_root_is_next_to_executable(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(runtime.sys, "platform", "win32")
+    monkeypatch.setattr(runtime.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(runtime.sys, "executable", str(tmp_path / "CineFlow.exe"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "elsewhere"))
+
+    assert runtime.application_root() == tmp_path
+    assert runtime.config_directory() == tmp_path / "config"
+    assert runtime.database_file() == tmp_path / "cachedb.sqlite3"
+
+
 def test_old_directory_variables_no_longer_move_folders(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(runtime.sys, "platform", "linux")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
@@ -45,9 +54,11 @@ def test_old_directory_variables_no_longer_move_folders(tmp_path, monkeypatch) -
 
 def test_export_directory_environment_wins_over_the_setting(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     root = tmp_path / "cineflow"
+    absolute = tmp_path / "media"
 
-    assert runtime.export_directory("/srv/media") == Path("/srv/media").resolve()
+    assert runtime.export_directory(str(absolute)) == absolute
     assert runtime.export_directory("exports") == root / "exports"
     monkeypatch.setenv("EXPORT_DIRECTORY", str(tmp_path / "share"))
-    assert runtime.export_directory("/srv/media") == tmp_path / "share"
+    assert runtime.export_directory(str(absolute)) == tmp_path / "share"

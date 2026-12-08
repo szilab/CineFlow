@@ -2,7 +2,8 @@
 
 Everything CineFlow writes lives below one application root (``CINEFLOW_HOME``):
 ``$XDG_CONFIG_HOME/cineflow`` (default ``~/.config/cineflow``) on Linux and
-macOS, ``%APPDATA%\\cineflow`` on Windows. The Docker image sets
+macOS, ``%APPDATA%\\cineflow`` on Windows. Frozen Windows executables use
+their containing directory so their data remains portable. The Docker image sets
 ``XDG_CONFIG_HOME=/data``. Only the export library root may live elsewhere:
 the ``EXPORT_DIRECTORY`` environment variable or the library module's
 ``export_directory`` setting moves it.
@@ -18,6 +19,8 @@ EXPORT_ENVIRONMENT = 'EXPORT_DIRECTORY'
 
 def application_root() -> Path:
     """Return the application root (CINEFLOW_HOME) of this platform."""
+    if sys.platform == 'win32' and getattr(sys, 'frozen', False):
+        return Path(sys.executable).resolve().parent
     if sys.platform == 'win32':
         base = os.environ.get('APPDATA') or Path.home() / 'AppData' / 'Roaming'
     else:

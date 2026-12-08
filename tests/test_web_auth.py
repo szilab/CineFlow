@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -69,7 +70,8 @@ def test_secret_key_is_generated_once_and_private(isolated_config_directory, mon
     first = load_secret_key()
     path = isolated_config_directory / '.cineflow' / 'secret'
     assert load_secret_key() == first and len(first) == 32
-    assert oct(path.stat().st_mode & 0o777) == '0o600'
+    if os.name != 'nt':
+        assert oct(path.stat().st_mode & 0o777) == '0o600'
     monkeypatch.setenv('CINEFLOW_SECRET_KEY', 'from-env')
     assert load_secret_key() == b'from-env'
 

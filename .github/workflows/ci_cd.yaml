@@ -75,6 +75,8 @@ jobs:
           enable-cache: true
       - name: Install locked development dependencies
         run: uv sync --locked --group dev
+      - name: Run Windows tests
+        run: uv run pytest --basetemp .pytest-codex -q
       - name: Build standalone executable
         run: uv run pyinstaller --clean --noconfirm packaging/windows/CineFlow.spec
       - name: Smoke-test executable

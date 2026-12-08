@@ -13,6 +13,7 @@ from cineflow.utils.directory import CleanupScheduler
 def isolated_config_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Give every test its own application root (CINEFLOW_HOME) and a fresh config singleton."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "home"))
     monkeypatch.delenv("EXPORT_DIRECTORY", raising=False)
     config_directory = tmp_path / "home" / "cineflow" / "config"
     SingletonMeta._instances.pop(Config, None)
